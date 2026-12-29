@@ -1,0 +1,662 @@
+---
+title: "Row, column and table rules for a DuckLake over Quack"
+subtitle: "How this prototype works, how to run it, and what else would have been possible"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    embed-resources: true
+    code-overflow: wrap
+    mermaid:
+      theme: neutral
+---
+
+This prototype protects a DuckLake whose catalog is a DuckDB file instead of a
+PostgreSQL database. Users log in with their Keycloak token. Each of them then
+sees only the tables, columns and rows that their groups and roles allow. To
+DuckDB on the user's side, everything else doesn't exist.
+
+Two things were important in the design:
+
+- **The clients keep doing the work.** They read Parquet files themselves,
+  wherever a file may be read as a whole. Only files that mix allowed and
+  forbidden data are read by the server.
+- **DuckLake stays DuckLake.** Data inlining, time travel, schema changes and
+  encryption keep working, and the user's DuckDB needs no extra extension.
+
+::: {.callout-important}
+## Status: prototype
+It runs on localhost with a test identity provider, and it was tried with files
+in RustFS and with one real Keycloak token. It isn't installed on a server, and
+nobody else has reviewed its security yet. See
+[What was tested](#what-was-tested) and [Known gaps](#known-gaps).
+:::
+
+The PostgreSQL version of the same idea is described in
+[rls_explained.qmd](https://github.com/0814celsus/DuckLake_RLS_on_catalog/blob/main/docs/rls_explained.qmd) in the repository DuckLake_RLS_on_catalog.
+[A comparison](#compared-with-the-postgresql-version) is further down.
+
+## The big picture
+
+```{mermaid}
+flowchart TB
+  KC["Keycloak"] -- "access token:<br/>groups, roles" --> C["User's DuckDB 2.0.1<br/>ducklake + quack"]
+  C -- "catalog queries<br/>over HTTPS" --> N["nginx: TLS"]
+  C -- "whole files,<br/>signed links" --> S3[("object store<br/>encrypted Parquet")]
+  N --> Q
+  subgraph srv["catalog server"]
+    Q["quack + our extension quack_oidc"] --> G[("gate.db<br/>rules, filtered views")]
+    G --> CAT[("cat.db<br/>DuckLake catalog")]
+  end
+  Q -- "only files that mix allowed<br/>and forbidden data" --> S3
+```
+
+| Part | What it does |
+|---|---|
+| **Quack** | DuckDB's own client/server protocol. A DuckLake client sends its catalog queries as SQL over HTTP. Quack lets the server plug in two functions: one that checks the login, and one that sees every query before it runs and may replace it. |
+| **`quack_oidc`** (our extension, C++) | Provides these two functions. The first one verifies the Keycloak token. The second one checks and rewrites the query. It also makes the signed links. |
+| **`cat.db`** | The normal DuckLake catalog. The rules don't change its structure. |
+| **`gate.db`** | The rules (who may see what) and one filtered view per catalog table. The server opens it read-only. |
+| **Object store** | The Parquet files, encrypted by DuckLake. Readers have no account there. |
+
+: {tbl-colwidths="[22,78]"}
+
+The extension knows *who* someone is and *which kind of query* is acceptable.
+It doesn't know who may see what: that is decided in SQL, in `policy.sql`.
+
+## What users see
+
+The same queries, sent by four users to the small test lake (`matrix.sh`):
+
+| User | Groups and roles | `gold.sales.orders` | `gold.finance.balances` | `main.big`, `main.regions` |
+|---|---|---|---|---|
+| alice | group `/ducklake-sales` | yes, without `ssn` | doesn't exist | yes |
+| bob | group `/ducklake-finance` | doesn't exist | yes, without `iban` | yes |
+| carol | both groups, role `ducklake-pii` | yes, with `ssn` | yes, with `iban` | yes |
+| nobody | none | doesn't exist | doesn't exist | yes |
+
+"Doesn't exist" is meant literally. This is what alice gets when she asks for a
+finance table:
+
+```
+Catalog Error: Table with name "gold.finance.v_bal" does not exist
+because schema "gold.finance" does not exist.
+```
+
+## The rules
+
+### Words
+
+| Term | Meaning | Where it lives |
+|---|---|---|
+| **Tag** | A key and a value on a schema, table, view, macro or column, for example `access=sales` | DuckLake's own tables `ducklake_tag`, `ducklake_column_tag`, `ducklake_view_column_tag` in `cat.db` |
+| **Grant** | "Members of group `/ducklake-sales` may see `access=sales`" | `sec.grants` in `gate.db` |
+| **Principal** | A group or realm role from the user's token | Read from the token at login |
+
+: {tbl-colwidths="[14,44,42]"}
+
+Tags say what something *is*. Grants say who may see it. Nobody is ever granted
+a single table, and no user name appears in a rule.
+
+### Tables, views and macros: hidden until they are tagged
+
+An object is visible if **all** of these are true:
+
+1. It has an `access` tag **of its own**.
+2. Every `access` and `pii` tag on it, on its schema and on the schemas above
+   is granted to the user.
+3. It isn't locked. A table is locked when a replacement has lost a protected
+   column, see [Tags follow names](#tags-follow-names).
+
+What this means in practice:
+
+- **New tables are hidden** from everyone except admins until somebody tags
+  them. Forgetting the tag hides a table. It never opens one.
+- **`access=public`** shows an object to everyone who can log in.
+- **A tag on a schema only restricts.** It opens nothing inside. A table with
+  `access=public` in a schema with `access=finance` is visible to finance only.
+- **Several tags mean AND.** To show one table to sales *and* finance, use a
+  value of its own, for example `access=orders-shared`, and grant it to both
+  groups.
+
+### Columns: `pii`
+
+A column with a `pii` tag is missing from the table for everyone who isn't
+granted that value. The rest of the table stays usable. Three details:
+
+- If the tag is on a field *inside* a `STRUCT`, `LIST` or `MAP`, the whole
+  column is hidden.
+- A view stores SQL text, not columns. A `pii` tag on a view column therefore
+  hides the whole view.
+- Unlike tables, **new columns are visible at once**. Tag a sensitive column
+  before you fill it.
+
+### Rows: `rows`
+
+The tag `rows=region` on a column means: show a row only if the user is granted
+the key `region` with the value in that column. With this grant, alice sees only
+rows where the tagged column contains `EU`:
+
+```sql
+('group', '/ducklake-sales', 'region', 'EU')
+```
+
+`region` in the tag is the name of a grant key, not of the column, so the column
+can have any name. Rows where the column is `NULL` are hidden. Several `rows`
+tags on one table all have to be fulfilled.
+
+The tag works on a column of a table. On a field inside a `STRUCT` or on a
+column of a view it can't work, so it hides the whole table or view, and
+`sec.waiting` says why.
+
+::: {.callout-warning}
+## Check your spelling
+DuckLake allows any tag, so a misspelled one isn't an error. `acess=sales` keeps
+the table hidden, which is harmless. But `pi=restricted` instead of
+`pii=restricted` **protects nothing**. After tagging, look at the table as a user
+who shouldn't see the column.
+:::
+
+### Admins
+
+The realm role `ducklake-admin` skips all of this. Such a session sees and
+changes everything, and may run any SQL on the catalog server. **Give it only to
+people and jobs that you would also give the database file.**
+
+### Writing
+
+Only admins write to the lake. Every attempt by another user is refused by the
+server, even if they attach without `READ_ONLY`. The reason is simple: whoever
+replaces or updates a table must know all its rows. Otherwise the hidden ones
+would be lost.
+
+Temporary tables are no problem. They live in the user's own DuckDB:
+
+```sql
+CREATE TEMP TABLE my_orders AS FROM lake.gold.sales.orders;  -- works, with her rows
+CREATE TABLE lake.main.my_orders AS ...;                     -- Authorization failed
+```
+
+## What happens during a query
+
+```{mermaid}
+sequenceDiagram
+  autonumber
+  participant U as alice's DuckDB
+  participant Q as quack on the server
+  participant E as quack_oidc
+  participant G as gate.db / cat.db
+  participant S as object store
+  U->>Q: ATTACH, with the access token
+  Q->>E: oidc_authenticate(session, token)
+  E-->>Q: true, remembers her groups and roles until the token expires
+  loop 10 to 25 catalog queries per user query
+    U->>Q: SELECT ... FROM ducklake_table ...
+    Q->>E: rls_authorize(session, query)
+    E-->>Q: rewritten query, or refused
+    Q->>G: run it: ducklake_table is the filtered view
+    G-->>U: only rows alice may see
+  end
+  U->>S: read whole files through signed links
+  Note over Q,S: files with forbidden rows or columns:<br/>the server reads them and sends only the allowed part
+```
+
+### Login
+
+`oidc_authenticate` accepts a token only if all of this holds:
+
+- The signature fits a current key of the Keycloak realm. Only RS256 is
+  accepted. The keys are fetched from the realm, kept for ten minutes, and
+  fetched again when an unknown key appears.
+- Issuer and audience are the configured ones, and the token is an access token
+  that is valid now.
+
+Then it remembers the user name, groups and realm roles for this session. The
+session ends **exactly** when the token expires. A change of groups in Keycloak
+therefore takes effect with the next token.
+
+### Every query is checked and rewritten
+
+DuckLake's client sends SQL, so a user could also send SQL of their own. That is
+why `rls_authorize` sees every query first and does three things:
+
+1. **Rewrite.** Some names are replaced, because they would show more than the
+   filtered views. `duckdb_tables()` becomes `sec.server_tables()`, and
+   `"main"."ducklake_inlined_data_7_13"` becomes `sec.inlined(7,13)`.
+2. **Check.** DuckDB's own parser takes the rewritten query apart. Every part
+   has to be on a list of what a DuckLake client needs: one `SELECT`, the
+   catalog tables, about a dozen harmless functions. **Anything not on the list
+   is refused**, including kinds of SQL that don't exist yet.
+3. **Point to the views.** `USE gate` is put in front. Now
+   `main.ducklake_table` means the filtered view in `gate.db`, not the table in
+   `cat.db`.
+
+For an admin the query runs as it is, directly on `cat.db`.
+
+### The filtered views
+
+`gen_views.sql` writes one view per catalog table, with the same name and the
+same columns:
+
+```sql
+CREATE VIEW main.ducklake_table AS
+  SELECT * FROM cat.main.ducklake_table WHERE sec.visible(table_id) ...;
+```
+
+A catalog table that the script doesn't know gets `WHERE false`. If a new
+DuckLake version adds one, readers get nothing from it until someone has looked
+at it.
+
+## How the data gets to the user
+
+Hiding rows in the catalog isn't enough, because the rows themselves are in
+Parquet files. For every data file there are three possible answers:
+
+```{mermaid}
+flowchart TB
+  F["data file of a visible table"] --> P["Does the table have row rules<br/>or hidden columns for this user?"]
+  P -- "no" --> ALL["<b>whole file</b><br/>signed link + key,<br/>the client reads it"]
+  P -- "yes" --> R["Which rows of the file are allowed?"]
+  R -- "all, and no<br/>hidden column" --> ALL
+  R -- "none" --> NONE["<b>no file</b><br/>not in the list"]
+  R -- "some or unknown,<br/>or a hidden column" --> SOME["<b>withheld</b><br/>the server reads it and<br/>sends the allowed part"]
+```
+
+The second question is answered from DuckLake's statistics, without opening the
+file. If the smallest and the largest value of `region` are both `EU` and there
+is no `NULL`, the whole file is `EU`. If the statistics don't prove it, the file
+counts as "some".
+
+### Whole files: signed links
+
+The path in the file list is replaced by a link that opens exactly this one file
+for 15 to 30 minutes. The server signs it with its own key, and the key never
+leaves the server. Readers need no account at the object store. The same file
+keeps the same link for 15 minutes, so a client can use its cache.
+
+### Mixed files: the server reads them
+
+DuckLake can store small amounts of data directly in the catalog ("inlining").
+The client already knows how to read such rows. We use that: the allowed rows of
+a withheld file are announced as one more table of inlined rows,
+`ducklake_withheld_<table>_<version>`. When the client asks for it, the server
+reads the file through DuckLake itself, filters, and sends the result.
+
+So deletes, renamed columns and old versions remain DuckLake's business, and no
+change to the client is needed.
+
+Rows that really are inlined are filtered in the same way before they leave the
+server.
+
+### What that means for your tables
+
+| Table | Who reads it |
+|---|---|
+| No `rows` or `pii` tags | The client, always |
+| `rows` tag, **partitioned by that column** | The client, except for small leftovers |
+| `rows` tag, not partitioned | Mostly the server |
+| A `pii` column the user may not see | The server, every file |
+
+: {tbl-colwidths="[50,50]"}
+
+Two recommendations follow from this:
+
+- **Partition by the column of the row rule.** Then almost every file is
+  completely allowed or completely forbidden.
+- **Put sensitive columns of large tables into a table of their own.** Then the
+  rest can be read by the clients.
+
+### What encryption adds
+
+Use `ENCRYPTED` for the lake. The keys are in the catalog, so the same views
+protect them, and someone with only the Parquet files can't read anything. But
+DuckLake makes one key per *write operation*, not per file and not per column.
+So a key can fit several files of one `INSERT`, and it always opens all columns.
+That is why files with a hidden column are never handed out.
+
+## Why it is fast
+
+DuckLake sends 10 to 25 small catalog queries for one user query. The first
+version of this prototype worked out the rules again for each of them, which
+cost about 24 ms every time. Now they are worked out **once per session** and
+kept in variables of that session:
+
+| Variable | Content | Made again |
+|---|---|---|
+| `decision` | Visible tables, hidden columns, row rules | When names, columns or tags have changed |
+| `files` | Which files are whole, withheld or hidden | After every commit |
+| `inlined_…`, `withheld_…` | SQL text that reads the allowed rows | With the decision, or per snapshot |
+
+: {tbl-colwidths="[26,38,36]"}
+
+The extension counts the commits of all connections. As long as the number is
+the same, nothing has to be checked again, and the callback runs no SQL at all.
+
+Two properties keep this safe:
+
+- **The decision lists what is allowed, not what is forbidden.** If a table,
+  column or file appears between the decision and the query, it isn't on the
+  list and stays hidden.
+- **A commit that is under way counts as a change.** Nothing is remembered while
+  one is running.
+
+Measured on one machine, without network:
+
+| | alice (rules) | admin | Quack without our extension |
+|---|---|---|---|
+| Simple table, first query of a session | 0.17 s | 0.08 s | 0.08 s |
+| Simple table, every further query | 7–10 ms | 5–6 ms | 5–7 ms |
+| Table with row rules, first query | 0.58 s | 0.27 s | 0.26 s |
+| Table with row rules, every further query | about 100 ms | about 45 ms | about 40 ms |
+| Whole process: start, login, `ATTACH`, one query | 0.45–1.0 s | 0.28–0.55 s | – |
+
+With a real network, add the round trips of DuckLake's 10 to 25 catalog queries.
+Our extension doesn't add any.
+
+## Tags follow names
+
+DuckLake attaches a tag to the internal *number* of a table. `CREATE OR REPLACE
+TABLE` makes a new number, so the new table has no tags. In the PostgreSQL
+version, only the tags on its schema then still protect it ([known gap 1
+there](https://github.com/0814celsus/DuckLake_RLS_on_catalog/blob/main/docs/rls_explained.qmd)).
+
+Here, an object takes over the tags of whatever had its name before, column by
+column. This covers `CREATE OR REPLACE`, `DROP` followed by `CREATE`, the rename
+swap that dbt does, and schemas that are dropped and created again. A tag set on
+the new object itself wins over an old one with the same key.
+
+| Case | What happens |
+|---|---|
+| A **protected column is gone** after a replacement, for example `ssn` is now called `social` | Nobody can tell where its values went. The table is **locked** until an admin has tagged the new columns and set `review=done`. |
+| A protected column was dropped with `ALTER TABLE` before | That was on purpose. No lock. |
+| **Copy** under a new name | It is a new table and hidden. |
+| **Time travel** to a replaced version | Today's tags also hide rows and columns in the old versions, but they never open them. An old version needs its own `access` tag. |
+| **Expiring snapshots** deletes the old tables with their tags | The server first copies the tags that are still needed to the current table. This works only if the expiry runs **through Quack**. |
+
+: {tbl-colwidths="[34,66]"}
+
+To take a tag away, delete its row. DuckLake ends the tags of dropped tables
+itself, so an *ended* tag still counts here.
+
+## Running it
+
+### Files
+
+| File | Content |
+|---|---|
+| `policy.sql` | All rules: grants, decision, files, filters |
+| `gen_views.sql` | Makes the filtered views |
+| `authorize.cpp` | Checks and rewrites queries, counts commits |
+| `quack_oidc.cpp`, `sessions.hpp` | Token check, settings, sessions |
+| `s3_presign.cpp` | Signed links |
+| `build.sh` | Builds the extension into a work directory |
+| `setup.sh` | Creates a fresh test lake and its `gate.db` |
+| `serve.sh` | Starts the server with all settings |
+| `nginx/ducklake-quack.conf` | TLS in front of it |
+| `run.sh` | Builds and runs all tests |
+
+: {tbl-colwidths="[36,64]"}
+
+### Build and test
+
+```bash
+./run.sh          # about 8 minutes, fresh temporary directory
+```
+
+`build.sh` expects the self-built DuckDB 2.0.1 in `~/src/duckdb-v2.0.1`. An
+extension works only with exactly the DuckDB version it was built for.
+
+With a test like this on a shared machine, limit the memory. One of our test
+queries once used about 20 GB before limits were set:
+
+```bash
+systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 ./run.sh
+```
+
+### Settings of the server
+
+| Setting | Meaning | In `serve.sh` |
+|---|---|---|
+| `oidc_issuer`, `oidc_audience` | Which tokens are accepted | `OIDC_ISSUER`, `OIDC_AUDIENCE` |
+| `oidc_ca_file` | Certificate authority for the connection to Keycloak | `OIDC_CA_FILE` |
+| `memory_limit` | Memory for all queries together | `MEMORY_LIMIT`, 4 GB |
+| `max_temp_directory_size` | Temporary disk space | `TEMP_LIMIT`, 4 GB |
+| `max_execution_time` | Longest query | `MAX_MS`, 60,000 ms |
+
+`serve.sh` also locks the configuration, and allows the server to read only the
+lake's own data path. Keep the order of its statements. `USE cat; DETACH memory`
+in particular makes `cat` the default database, and DuckLake's commits need
+that.
+
+::: {.callout-warning}
+## Never without TLS
+Without TLS, the access token and the encryption keys of the files can be read
+on the network. Quack itself must listen on localhost only.
+:::
+
+### Connect
+
+```sql
+CREATE SECRET (TYPE quack, TOKEN '<access token>');
+ATTACH 'ducklake:quack:ducklake.example.com:443' AS lake (READ_ONLY);
+```
+
+If the server's certificate comes from a private certificate authority, run
+`SET GLOBAL ca_cert_file = '<file>'` first. It has to be `GLOBAL`.
+
+**When the token expires**, the next query fails with `Authorization failed`.
+Get a new token, replace the secret and attach again. This works in the running
+process:
+
+```sql
+CREATE OR REPLACE SECRET (TYPE quack, TOKEN '<new token>');
+DETACH lake;
+ATTACH 'ducklake:quack:ducklake.example.com:443' AS lake (READ_ONLY);
+```
+
+The realm's access tokens live for 300 seconds. An app that stays open has to do
+this every five minutes, or needs a client with a longer token lifetime in
+Keycloak.
+
+### Classify a new table
+
+All of this as an admin. First look at what is waiting:
+
+```sql
+FROM quack_query('quack:<server>', 'FROM gate.sec.waiting');
+```
+
+```
+kind,name,id,reason
+table,gold.sales.returns,9,no access tag
+```
+
+Then tag **the sensitive columns first, the table last**. Nobody sees the table
+in between:
+
+```sql
+FROM quack_query('quack:<server>', $$
+  INSERT INTO cat.main.ducklake_column_tag
+         (table_id, column_id, begin_snapshot, key, value)
+  SELECT table_id, column_id, 0, 'pii', 'restricted'
+  FROM cat.main.ducklake_column JOIN gate.sec.waiting w ON w.id = table_id
+  WHERE w.name = 'gold.sales.returns'
+    AND column_name = 'ssn' AND end_snapshot IS NULL $$);
+
+FROM quack_query('quack:<server>', $$
+  INSERT INTO cat.main.ducklake_tag (object_id, begin_snapshot, key, value)
+  SELECT id, 0, 'access', 'sales'
+  FROM gate.sec.waiting WHERE name = 'gold.sales.returns' $$);
+
+COMMENT ON TABLE lake.gold.sales.returns IS 'Returned orders';
+```
+
+**Why the `COMMENT`?** DuckLake clients load the list of tables again only when
+the schema version changes. Writing a tag doesn't change it, but `COMMENT ON`
+does. Without it, open sessions don't notice the new table. If a rule became
+*stricter*, they get an error instead of wrong results: "The access rules of
+this table have changed. Please attach the lake again."
+
+### Other tasks
+
+| Task | How |
+|---|---|
+| Unlock a table after a protected column is gone | Tag the new columns, then add the tag `review=done` to the table |
+| Show a column that was tagged by its old name | Tag it `pii=public` |
+| Take a tag away | `DELETE FROM cat.main.ducklake_tag WHERE …`, then `COMMENT ON` |
+| Give a group more rights | Add a row to `sec.grants` in `policy.sql`, create `gate.db` again, restart the server |
+| Expire snapshots | `CALL ducklake_expire_snapshots('lake', …)` as an admin **through Quack**, never directly on `cat.db` |
+| Find out why a query was refused | `server_log.csv` in the lake's directory, "query refused: …" |
+
+: {tbl-colwidths="[36,64]"}
+
+`setup.sh` creates the lake *and* `gate.db`. For an existing lake, stop the
+server and run only the second part of it: attach `cat.db` and a new `gate.db`,
+load the extension, then read `policy.sql`, `gen_views.sql` and `views.gen.sql`.
+
+## Compared with the PostgreSQL version
+
+| | PostgreSQL | Quack |
+|---|---|---|
+| Who enforces the rules | PostgreSQL's row-level security | Our extension and the views in `gate.db` |
+| Tables, views, columns | yes | yes |
+| Rows | no | yes |
+| Hidden columns also protected in the files | no | yes, the server reads those files |
+| Objects without a tag | visible | **hidden** |
+| After `CREATE OR REPLACE` | tags lost, only those on the schema still protect | tags stay |
+| Readers need an account at the object store | yes | no |
+| Own code that has to be right | about 500 lines of SQL | about 1,100 lines of C++ and 240 of SQL |
+| Maturity | installed and used by a test app | prototype |
+
+The main argument against the Quack version is the amount of our own code that
+has to be right. PostgreSQL's row-level security has been tested by thousands of
+people. Our callback has been tested by us.
+
+## Would it work without tags?
+
+Tags with grants are a common model: Snowflake, Databricks and AWS Lake Formation
+offer the same idea. It fits here as well. Rights follow from what data *is*, a
+new group needs one grant instead of fifty, and the same tag works in every
+layer of the lake.
+
+What isn't elegant is **where our tags are stored**. DuckLake ties them to
+internal numbers, deletes them together with old snapshots, and has no SQL to
+set them. Section 3 of `policy.sql`, almost a third of that file, is mostly there
+to compensate for this.
+
+| Alternative | Good | Not so good | Fits when |
+|---|---|---|---|
+| **Separate lakes**, one per department: own catalog, own bucket, only the login is checked | By far the simplest and strongest. No views, no callback, hardly any own code | Nothing per row or column. Shared data has to be published as tables of its own. No transaction across lakes | Access is split by department anyway |
+| **Grants on tables**: "group sales may read `gold.sales.orders`, columns a, b, c" | Everyone knows it. Hidden by default without any extra rule | One grant per table and group. Sensitive columns have to be listed for every table | There are few tables or few groups |
+| **Rules by path**: everything below `gold.sales` belongs to sales | Nearly no maintenance | A table in the wrong schema is open at once. Says nothing about columns or rows | The schemas already are the departments |
+| **Published extracts**: tables such as `orders_eu` or `customers_without_pii` | Readable by clients at full speed. No row rules needed | More tables, more pipelines, copies that get old | There are few, stable groups of readers |
+| **Classification by name in a table of its own**, for example generated from dbt's `meta` | Same rules as today. No number, no expiry, no lost tag. Changes are reviewed in Git | Renaming a table needs a change there too | **This is our recommendation, see below** |
+
+: {tbl-colwidths="[28,26,26,20]"}
+
+### Recommendation: keep the model, store it by name
+
+Keep tags and grants, but move the tags from DuckLake's tables into one table of
+our own, with names instead of numbers:
+
+```sql
+classification(object, column_name, key, value)
+-- 'gold.sales.orders', NULL,     'access', 'sales'
+-- 'gold.sales.orders', 'ssn',    'pii',    'restricted'
+-- 'gold.sales.orders', 'region', 'rows',   'region'
+```
+
+Because every table now needs its own tag, this has become safe:
+
+- A **replaced** table has the same name, so it has the same rules. Nothing has
+  to be taken over.
+- A **renamed** or new table has no entry, so it is hidden.
+- If a **classified column is missing**, the table is locked, as today, by
+  comparing two lists.
+- **Expired snapshots** don't matter any more.
+
+It also has a price. An admin who renames a protected table to a *public* name
+opens it. Today the old tags would still protect it.
+
+We estimate that section 3 of `policy.sql` would shrink from 58 lines to 10 or 15.
+This isn't built or tested.
+
+If row and column rules turn out not to be needed at all, separate lakes are the
+better choice.
+
+## What DuckLake could do for us
+
+Most of the prototype exists because DuckLake's client talks to its catalog in
+SQL. We have to understand every query, check it and translate it.
+
+That is about to change. In November 2026, a **REST API** was merged into
+DuckLake's development version. It has a small set of fixed requests instead of
+SQL. "REST API" and "Roles and access control" are both on the
+[roadmap for DuckLake 2.0](https://ducklake.select/roadmap). With it, the
+callback and the views would no longer be needed. What remains is the login and
+the decision who may see what. Today, though, the REST server has a single
+token for everyone and speaks only HTTP.
+
+Four small additions would be enough to put our rules there:
+
+| Addition | What we could remove |
+|---|---|
+| The REST server asks a function of ours who the user is and what they may see | `authorize.cpp`, `gen_views.sql` and the part of `policy.sql` that builds SQL text |
+| Signed links as a field of the file list | `s3_presign.cpp` |
+| SQL to set tags, and tags that survive `CREATE OR REPLACE` | The `INSERT` and `COMMENT` steps, most of section 3 of `policy.sql` |
+| One encryption key per file | Nothing, but a key would then never fit a forbidden file |
+
+: {tbl-colwidths="[45,55]"}
+
+For the time being this means: the prototype is a good way to learn what is
+needed. Before investing much into its C++ part, look at what DuckLake 2.0
+brings.
+
+## What was tested
+
+| Test | Result | What it checks |
+|---|---|---|
+| `test_oidc.py` | 107 of 107 | Forged, expired and damaged tokens, changed keys, Keycloak not reachable, many requests at once |
+| `test_tls.py` | 35 of 35 | Two DuckDB clients through nginx, large answers, limits, no token on disk |
+| `test_rows.py` | 174 of 174 | See below |
+| `test_rows.py` with files in RustFS | 179 of 179 | The same, plus links that were altered or not signed |
+
+: {tbl-colwidths="[25,17,58]"}
+
+`test_rows.py` compares what four users read in all versions of all tables with
+a direct read of the lake. It then tries about 80 queries that a client would
+never send, from reading hidden tables to changing the session's variables. It
+also covers writing, replaced and renamed tables, old versions, rule changes in
+open sessions, and expired snapshots.
+
+Separately, readers queried while another session committed 500 times: 3,000
+answers, none with a forbidden, missing or half-written row.
+
+**Not tested:**
+
+- Access from another machine, and in miniHost.
+- The nginx configuration in the real nginx, with a real certificate.
+- The `pii` role with a real Keycloak token. Alice's real token was tested.
+- An independent security review.
+
+## Known gaps
+
+1. **New columns are visible at once** in a table that is already tagged. Tag
+   them before filling them.
+2. **A new table with an old name is visible at once** if the old one was tagged,
+   because it takes over the tags.
+3. **Views aren't checked for what they read.** A view with a granted tag is
+   listed with its SQL text, even if it uses a table the user can't see. Its data
+   stays protected, because the query runs against the filtered tables.
+4. **A table that is dropped, expired and then created again** has lost its tags.
+   It is hidden until someone tags it.
+5. **Queries that run longer than the link** (15 to 30 minutes) can fail while
+   reading files.
+6. **The change feed** (`table_insertions`, `table_deletions`) doesn't include
+   rows from withheld files.
+7. **Readers learn a little from what stays visible:** snapshot numbers and their
+   times, for example, so they can see *that* something was written.
+8. **A new DuckDB or DuckLake version** can send queries that aren't on the list.
+   They are refused, so readers get errors until the list is extended. Run
+   `run.sh` before every update.
